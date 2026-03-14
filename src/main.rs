@@ -1,5 +1,7 @@
 #![cfg_attr(target_arch = "wasm32", allow(unused))]
 
+use diffeq::ode::{options, Ode};
+use diffeq::ode::{options::OdeOptionMap, problem::OdeProblem};
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
 
@@ -30,92 +32,225 @@ fn main() {
             .start(
                 canvas,
                 web_options,
-                Box::new(|_cc| Ok(Box::new(MemristorApp::default()))),
+                Box::new(|_cc| Ok(Box::new(MinatiApp::default()))),
             )
             .await
             .expect("Failed to start eframe");
     });
 }
 
-// ── App state ──────────────────────────────────────────────
+// ── MMS memristor switching function ───────────────────────
 
-struct MemristorApp {
-    r_on: f64,
-    r_off: f64,
-    mu_v: f64,
-    d: f64,
-    v_amp: f64,
-    freq: f64,
-    n_points: usize,
-    x_min: f64,
-    x_max: f64,
+fn fun_mms(chi: f64, w: f64, v_on: f64, v_off: f64, tau_mem: f64) -> f64 {
+    let vt = 25.7e-3;
+    let e1 = (-(chi - v_on) / vt).exp();
+    let e2 = (-(chi + v_off) / vt).exp();
+    (1.0 / tau_mem) * ((1.0 - w) / (1.0 + e1) - w * (1.0 - 1.0 / (1.0 + e2)))
 }
 
-impl Default for MemristorApp {
-    fn default() -> Self {
+// ── Oscillator parameters ──────────────────────────────────
+
+#[derive(Clone)]
+struct OscParams {
+    a11: f64,
+    a12: f64,
+    a22: f64,
+    a23: f64,
+    a31: f64,
+    a33: f64,
+    b: f64,
+    c: f64,
+    r1: f64,
+    tau1: f64,
+    // memristor parameters
+    r_on: f64,
+    r_off: f64,
+    v_on: f64,
+    v_off: f64,
+    tau_mem: f64,
+}
+
+impl OscParams {
+    fn from_r3(r3: f64) -> Self {
+        let r1 = 15e3;
+        let r4 = 1e3;
+        let r5 = 1e3;
+        let r6 = 22e3;
+        let r7 = 1e3;
+        let r8 = 33e3;
+        let r9 = 1e3;
+        let r10 = 47e3;
+        let r11 = 100e3;
+        let c1 = 47e-6;
+        let c2 = 22e-6;
+        let _c3 = 47e-6;
+        let rr = 1e3;
+
+        let a11 = -c1 * rr / (_c3 * r8);
+        let a12 = -c1 * rr / (_c3 * r7);
+        let a22 = -c1 * rr / (c2 * r6);
+        let a23 = -c1 * rr / (c2 * r5);
+        let a31 = -rr / r9;
+        let a33 = -rr / r4;
+        let b = r11 / r10;
+        let c = rr / r3;
+        let tau1 = rr * c1;
+
         Self {
-            r_on: 100.0,
-            r_off: 16_000.0,
-            mu_v: 1e-14,
-            d: 10.0,
-            v_amp: 1.0,
-            freq: 1.0,
-            n_points: 1000,
-            x_min: -5.0,
-            x_max: 5.0,
+            a11,
+            a12,
+            a22,
+            a23,
+            a31,
+            a33,
+            b,
+            c,
+            r1,
+            tau1,
+            r_on: 5e3,
+            r_off: 100e3,
+            v_on: 0.5,
+            v_off: 0.4,
+            tau_mem: 1e-4,
         }
     }
 }
 
-impl MemristorApp {
-    fn simulate(&self) -> Vec<[f64; 2]> {
-        let d_m = self.d * 1e-9;
-        let r_on = self.r_on;
-        let r_off = self.r_off;
-        let mu_v = self.mu_v;
-        let v_amp = self.v_amp;
-        let freq = self.freq;
+// ── Plot mode ──────────────────────────────────────────────
 
-        let system = move |t: f64, y: &Vec<f64>| -> Vec<f64> {
-            let x = y[0].clamp(0.0, 1.0);
-            let v = v_amp * (2.0 * std::f64::consts::PI * freq * t).sin();
-            let m = r_on * x + r_off * (1.0 - x);
-            let current = v / m;
-            vec![mu_v * r_on / (d_m * d_m) * current]
+#[derive(Clone, Copy, PartialEq)]
+enum PlotMode {
+    Attractors,
+    TimeSeries,
+}
+
+// ── App state ──────────────────────────────────────────────
+
+struct MinatiApp {
+    r3: f64,
+    t_end: f64,
+    n_points: usize,
+    // initial conditions
+    y1_0: f64,
+    y2_0: f64,
+    y3_0: f64,
+    w_0: f64,
+    // plot mode
+    plot_mode: PlotMode,
+    // cached solution
+    cached_sol: Option<CachedSolution>,
+}
+
+struct CachedSolution {
+    tout: Vec<f64>,
+    y1: Vec<f64>,
+    y2: Vec<f64>,
+    y3: Vec<f64>,
+    w: Vec<f64>,
+}
+
+impl CachedSolution {
+    fn get_data(&self, idx: usize) -> &[f64] {
+        match idx {
+            0 => &self.y1,
+            1 => &self.y2,
+            2 => &self.y3,
+            3 => &self.w,
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Default for MinatiApp {
+    fn default() -> Self {
+        Self {
+            r3: 4e3,
+            t_end: 100.0,
+            n_points: 5000,
+            y1_0: 0.2,
+            y2_0: 0.0,
+            y3_0: 0.0,
+            w_0: 0.5,
+            plot_mode: PlotMode::Attractors,
+            cached_sol: None,
+        }
+    }
+}
+
+impl MinatiApp {
+    fn simulate(&mut self) {
+        let params = OscParams::from_r3(self.r3);
+
+        let p = params.clone();
+        let system = move |_t: f64, y: &Vec<f64>| -> Vec<f64> {
+            let (y1, y2, y3, w) = (y[0], y[1], y[2], y[3]);
+
+            let mem_conductance = w / p.r_on + (1.0 - w) / p.r_off;
+            let u = -p.b * y2 * (1.0 + p.r1 * mem_conductance);
+            let chi = -p.b * y2;
+
+            let dy1 = p.a11 * y1 + p.a12 * y2;
+            let dy2 = p.a22 * y2 + p.a23 * y3;
+            let dy3 = p.a31 * y1 + p.a33 * y3 - p.c * u;
+            let dw = p.tau1 * fun_mms(chi, w, p.v_on, p.v_off, p.tau_mem);
+
+            vec![dy1, dy2, dy3, dw]
         };
 
-        let t0 = 0.0;
-        let tf = 1.0 / self.freq;
-
-        let problem = diffeq::ode::problem::OdeProblem::builder()
-            .tspan_linspace(t0, tf, self.n_points)
+        let problem = OdeProblem::builder()
+            .tspan_linspace(0.0, self.t_end, self.n_points)
             .fun(system)
-            .init(vec![0.5])
+            .init(vec![self.y1_0, self.y2_0, self.y3_0, self.w_0])
             .build()
             .unwrap();
 
-        let result = problem.solve(diffeq::ode::Ode::Ode45, Default::default());
+        let mut options = OdeOptionMap::default();
+        options.insert(
+            "reltol",
+            options::OdeOption::Reltol(diffeq::ode::options::Reltol(1e-8)),
+        );
+        options.insert(
+            "abstol",
+            options::OdeOption::Abstol(diffeq::ode::options::Abstol(1e-8)),
+        );
+
+        let result = problem.solve(Ode::Ode45fe, options);
 
         match result {
-            Ok(sol) => sol
-                .tout
-                .iter()
-                .zip(sol.yout.iter())
-                .map(|(t, y)| {
-                    let x = y[0].clamp(0.0, 1.0);
-                    let v = self.v_amp * (2.0 * std::f64::consts::PI * self.freq * t).sin();
-                    let m = self.r_on * x + self.r_off * (1.0 - x);
-                    let current = v / m;
-                    [v, current * 1e3]
-                })
-                .collect(),
-            Err(_) => vec![],
+            Ok(sol) => {
+                let n = sol.tout.len();
+                let mut tout = Vec::with_capacity(n);
+                let mut y1 = Vec::with_capacity(n);
+                let mut y2 = Vec::with_capacity(n);
+                let mut y3 = Vec::with_capacity(n);
+                let mut w = Vec::with_capacity(n);
+
+                for (t, yv) in sol.tout.iter().zip(sol.yout.iter()) {
+                    tout.push(*t);
+                    y1.push(yv[0]);
+                    y2.push(yv[1]);
+                    y3.push(yv[2]);
+                    w.push(yv[3]);
+                }
+
+                self.cached_sol = Some(CachedSolution {
+                    tout,
+                    y1,
+                    y2,
+                    y3,
+                    w,
+                });
+            }
+            Err(_) => {
+                self.cached_sol = None;
+            }
         }
     }
 }
 
-impl eframe::App for MemristorApp {
+impl eframe::App for MinatiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // ── AGH colors ─────────────────────────────────
         let agh_bg = egui::Color32::from_rgb(247, 249, 248);
         let agh_green = egui::Color32::from_rgb(0, 105, 60);
         let agh_red = egui::Color32::from_rgb(167, 25, 48);
@@ -127,63 +262,242 @@ impl eframe::App for MemristorApp {
         visuals.widgets.hovered.bg_fill = agh_red;
         ctx.set_visuals(visuals);
 
-        egui::SidePanel::left("controls").show(ctx, |ui| {
-            ui.heading("Memristor Parameters");
-            ui.separator();
+        // ── Track if any parameter changed ─────────────
+        let mut changed = false;
 
-            ui.label("R_on (Ω)");
-            ui.add(egui::Slider::new(&mut self.r_on, 10.0..=1000.0).logarithmic(true));
+        egui::SidePanel::left("controls")
+            .min_width(220.0)
+            .show(ctx, |ui| {
+                ui.heading("Minati Oscillator");
+                ui.separator();
 
-            ui.label("R_off (Ω)");
-            ui.add(egui::Slider::new(&mut self.r_off, 1000.0..=100_000.0).logarithmic(true));
+                // ── Circuit parameter ──────────────────
+                ui.label("R₃ (Ω)");
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.r3, 1e3..=100e3)
+                            .logarithmic(true)
+                            .custom_formatter(|v, _| {
+                                if v >= 1e3 {
+                                    format!("{:.1} kΩ", v / 1e3)
+                                } else {
+                                    format!("{:.0} Ω", v)
+                                }
+                            }),
+                    )
+                    .changed();
 
-            ui.label("μ_v (m²/Vs)");
-            ui.add(
-                egui::Slider::new(&mut self.mu_v, 1e-16..=1e-12)
-                    .logarithmic(true)
-                    .custom_formatter(|v, _| format!("{:.1e}", v)),
-            );
+                ui.separator();
+                ui.label("Simulation time (s)");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.t_end, 1.0..=500.0).logarithmic(true))
+                    .changed();
 
-            ui.label("Device thickness D (nm)");
-            ui.add(egui::Slider::new(&mut self.d, 1.0..=50.0));
+                ui.label("Output points");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.n_points, 1000..=20000))
+                    .changed();
 
-            ui.label("V amplitude (V)");
-            ui.add(egui::Slider::new(&mut self.v_amp, 0.1..=5.0));
+                // ── Initial conditions ─────────────────
+                ui.separator();
+                ui.heading("Initial Conditions");
 
-            ui.label("Frequency (Hz)");
-            ui.add(egui::Slider::new(&mut self.freq, 0.1..=10.0));
+                ui.label("y₁(0)");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.y1_0, -2.0..=2.0).step_by(0.01))
+                    .changed();
 
-            ui.separator();
-            ui.label("X-axis range");
-            ui.add(egui::Slider::new(&mut self.x_min, -10.0..=0.0).text("min"));
-            ui.add(egui::Slider::new(&mut self.x_max, 0.0..=10.0).text("max"));
+                ui.label("y₂(0)");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.y2_0, -2.0..=2.0).step_by(0.01))
+                    .changed();
 
-            ui.separator();
-            if ui.button("Reset defaults").clicked() {
-                *self = Self::default();
-            }
-        });
+                ui.label("y₃(0)");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.y3_0, -2.0..=2.0).step_by(0.01))
+                    .changed();
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Memristor I-V Characteristic");
+                ui.label("w(0)");
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.w_0, 0.0..=1.0).step_by(0.01))
+                    .changed();
 
-            let data = self.simulate();
-            let line = Line::new("I-V curve", PlotPoints::new(data)).width(2.0);
-
-            Plot::new("iv_plot")
-                .x_axis_label("Voltage (V)")
-                .y_axis_label("Current (mA)")
-                .show_axes(true)
-                .show_grid(true)
-                .include_x(self.x_min)
-                .include_x(self.x_max)
-                .allow_boxed_zoom(true)
-                .allow_drag(true)
-                .allow_scroll(true)
-                .allow_zoom(true)
-                .show(ui, |plot_ui| {
-                    plot_ui.line(line);
+                // ── Plot mode selector ──────────────────
+                ui.separator();
+                ui.heading("Plot Mode");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.plot_mode, PlotMode::Attractors, "Attractors");
+                    ui.selectable_value(&mut self.plot_mode, PlotMode::TimeSeries, "Time Series");
                 });
+
+                // ── Reset ──────────────────────────────
+                ui.separator();
+                if ui.button("Reset defaults").clicked() {
+                    *self = Self::default();
+                    changed = true;
+                }
+            });
+
+        // ── Simulate on first run or parameter change ──
+        if self.cached_sol.is_none() || changed {
+            self.simulate();
+        }
+
+        // ── Central panel ──────────────────────────
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("Minati 4D Memristive Oscillator");
+
+            match self.plot_mode {
+                PlotMode::Attractors => {
+                    struct SubplotCfg {
+                        id: &'static str,
+                        x_label: &'static str,
+                        y_label: &'static str,
+                        x_idx: usize,
+                        y_idx: usize,
+                    }
+
+                    let subplots = [
+                        SubplotCfg {
+                            id: "y1_y2",
+                            x_label: "y₁",
+                            y_label: "y₂",
+                            x_idx: 0,
+                            y_idx: 1,
+                        },
+                        SubplotCfg {
+                            id: "y1_y3",
+                            x_label: "y₁",
+                            y_label: "y₃",
+                            x_idx: 0,
+                            y_idx: 2,
+                        },
+                        SubplotCfg {
+                            id: "y2_y3",
+                            x_label: "y₂",
+                            y_label: "y₃",
+                            x_idx: 1,
+                            y_idx: 2,
+                        },
+                        SubplotCfg {
+                            id: "y1_w",
+                            x_label: "y₁",
+                            y_label: "w",
+                            x_idx: 0,
+                            y_idx: 3,
+                        },
+                    ];
+
+                    let available = ui.available_size();
+                    let plot_h = (available.y - 8.0) / 2.0;
+
+                    for row in 0..2 {
+                        ui.horizontal(|ui| {
+                            let plot_w = available.x / 2.0 - 4.0;
+                            for col in 0..2 {
+                                let sp = &subplots[row * 2 + col];
+                                let data: Vec<[f64; 2]> = match &self.cached_sol {
+                                    Some(sol) => {
+                                        let xs = sol.get_data(sp.x_idx);
+                                        let ys = sol.get_data(sp.y_idx);
+                                        xs.iter().zip(ys.iter()).map(|(&x, &y)| [x, y]).collect()
+                                    }
+                                    None => vec![],
+                                };
+                                let line = Line::new(sp.id, PlotPoints::new(data))
+                                    .width(1.5)
+                                    .color(agh_green);
+
+                                Plot::new(sp.id)
+                                    .x_axis_label(sp.x_label)
+                                    .y_axis_label(sp.y_label)
+                                    .show_axes(true)
+                                    .show_grid(true)
+                                    .data_aspect(1.0)
+                                    .allow_boxed_zoom(true)
+                                    .allow_drag(true)
+                                    .allow_scroll(true)
+                                    .allow_zoom(true)
+                                    .width(plot_w)
+                                    .height(plot_h)
+                                    .show(ui, |plot_ui| {
+                                        plot_ui.line(line);
+                                    });
+                            }
+                        });
+                    }
+                }
+
+                PlotMode::TimeSeries => {
+                    struct TsCfg {
+                        id: &'static str,
+                        label: &'static str,
+                        idx: usize,
+                        color: egui::Color32,
+                    }
+
+                    let ts_plots = [
+                        TsCfg {
+                            id: "t_y1",
+                            label: "y₁(t)",
+                            idx: 0,
+                            color: agh_green,
+                        },
+                        TsCfg {
+                            id: "t_y2",
+                            label: "y₂(t)",
+                            idx: 1,
+                            color: agh_red,
+                        },
+                        TsCfg {
+                            id: "t_y3",
+                            label: "y₃(t)",
+                            idx: 2,
+                            color: egui::Color32::from_rgb(50, 50, 180),
+                        },
+                        TsCfg {
+                            id: "t_w",
+                            label: "w(t)",
+                            idx: 3,
+                            color: egui::Color32::from_rgb(180, 120, 0),
+                        },
+                    ];
+
+                    let available = ui.available_size();
+                    let plot_h = (available.y - 16.0) / 4.0;
+
+                    for ts in &ts_plots {
+                        let data: Vec<[f64; 2]> = match &self.cached_sol {
+                            Some(sol) => {
+                                let ys = sol.get_data(ts.idx);
+                                sol.tout
+                                    .iter()
+                                    .zip(ys.iter())
+                                    .map(|(&t, &y)| [t, y])
+                                    .collect()
+                            }
+                            None => vec![],
+                        };
+                        let line = Line::new(ts.id, PlotPoints::new(data))
+                            .width(1.5)
+                            .color(ts.color);
+
+                        Plot::new(ts.id)
+                            .x_axis_label("t")
+                            .y_axis_label(ts.label)
+                            .show_axes(true)
+                            .show_grid(true)
+                            .allow_boxed_zoom(true)
+                            .allow_drag(true)
+                            .allow_scroll(true)
+                            .allow_zoom(true)
+                            .height(plot_h)
+                            .show(ui, |plot_ui| {
+                                plot_ui.line(line);
+                            });
+                    }
+                }
+            }
         });
     }
 }
